@@ -1254,6 +1254,7 @@ body {
 }
 
 .player-input-area {
+    position: relative;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1992,8 +1993,8 @@ body > .content,
     transform: translateY(1px);
 }
 
-/* 移动端等待态：等待条铺满输入框，时钟居中显示；停止按钮为右上角的 X 图标。 */
-.player-compose-row .loader {
+/* 移动端等待态：等待浮层铺满整个输入区域（含发送按钮行与内边距），与底层元素零对齐依赖。 */
+#waitImg {
     position: absolute;
     z-index: 2;
     inset: 0;
@@ -2005,7 +2006,7 @@ body > .content,
     border-radius: 0;
 }
 
-.player-compose-row .wait-clock {
+#waitImg .wait-clock {
     flex: none;
     width: auto;
     height: min(80%, 52px);

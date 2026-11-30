@@ -146,6 +146,7 @@ document.addEventListener("DOMContentLoaded", function (event) {
     const radioButton = document.querySelector('#radio-button');
     const backgroundMusicStorageKey = "aliya_background_music";
     const playModeStorageKey = "aliya_background_music_mode";
+    const sendSoundStorageKey = "aliya_send_sound";
     const backgroundMusicSources = {
         letter: "audio/music/letter.mp3",
         aliya: "audio/music/aliya.mp3",
@@ -227,6 +228,7 @@ document.addEventListener("DOMContentLoaded", function (event) {
 
     var savedBackgroundMusic = localStorage.getItem(backgroundMusicStorageKey) || "letter";
     var savedPlayMode = localStorage.getItem(playModeStorageKey) || "single";
+    var sendSoundEnabled = localStorage.getItem(sendSoundStorageKey) === "1";
     applyPlayMode(savedPlayMode);
     applyBackgroundMusic(savedBackgroundMusic, false);
 
@@ -1237,6 +1239,8 @@ document.addEventListener("DOMContentLoaded", function (event) {
                 elapsed += agentSegmentDelayMs(seg);
                 scheduleSegmentPlayback(function() {
                     appendMessage("aliya", seg, null, null, null, null, ref);
+                    // 发送音效：每个分段气泡出现时各响一次；用独立 Audio 实例，避免同元素播放中再调 play() 被吞。
+                    if (sendSoundEnabled) safePlay(new Audio("audio/msg.wav"));
                 }, elapsed);
             });
             // 图片在最后一段之后渲染（无文字分段时首图承载 msgId）
@@ -1246,13 +1250,15 @@ document.addEventListener("DOMContentLoaded", function (event) {
                         appendMessage("aliya", null, null, [imgUrl], null, null, ref);
                     });
                 } else {
-                    elapsed += 300;
-                    var imgDelay = elapsed;
-                    scheduleSegmentPlayback(function() {
-                        images.forEach(function(imgUrl) {
-                            appendMessage("aliya", null, null, [imgUrl], null, null, ref);
-                        });
-                    }, imgDelay);
+                elapsed += 300;
+                var imgDelay = elapsed;
+                scheduleSegmentPlayback(function() {
+                    images.forEach(function(imgUrl) {
+                        appendMessage("aliya", null, null, [imgUrl], null, null, ref);
+                    });
+                    // 发送音效：分段后延迟出现的图片气泡出现时响一次。
+                    if (sendSoundEnabled) safePlay(new Audio("audio/msg.wav"));
+                }, imgDelay);
                 }
             }
             if (messageMeta && (messageMeta.timestamp || messageMeta.proactiveScheduleControlFailed || (messageMeta.proactiveScheduleActionTypes || []).length)) {
@@ -1845,6 +1851,8 @@ document.addEventListener("DOMContentLoaded", function (event) {
                         var polledItem = rememberTimelineItem("aliya", hrResult.text, polledImages, m.id, polledMeta.timestamp,
                             polledMeta.proactiveScheduleActionTypes, polledMeta.proactiveScheduleControlFailed, m.content);
                         renderAliyaMessage(hrResult.text, polledImages, false, polledMeta, m.id, polledItem.ref);
+                        // 发送音效：每条 Aliya 新消息的首个气泡各响一次；分段/图片由延迟回调各自响起。
+                        if (sendSoundEnabled) safePlay(new Audio("audio/msg.wav"));
                         // 用 IIFE 捕获本条消息内容，避免 var 循环变量被 setTimeout 闭包引用到最后一条消息。
                         (function (contentKey) {
                             recentlyReceivedSet[contentKey] = true;
@@ -2067,6 +2075,8 @@ document.addEventListener("DOMContentLoaded", function (event) {
                 // id 是本条 sendMessage 自己提前标记的（用于挡 poll），若此处检查 id 会把自己的渲染也挡掉。
                 if (!recentlyReceivedSet[rawText]) {
                     renderAliyaMessage(hrResult.text, processed.images, false, assistantMeta, msgId, assistantItem.ref);
+                    // 发送音效：Aliya 回复首个气泡出现时响一次；后续分段/图片由 renderAliyaMessage 内的延迟回调各自响起。
+                    if (sendSoundEnabled) safePlay(new Audio("audio/msg.wav"));
                 }
                 // 防重标记：分段输出开启时，Misskey 时间线会把一条回复拆成多条独立消息，
                 // 而 /api/chat 同步返回的 rawText 是合并文本。两者 content 对不上会导致 poll 重复渲染。
@@ -2263,6 +2273,7 @@ document.addEventListener("DOMContentLoaded", function (event) {
     var segTokenInput = document.getElementById("segToken");
     var backgroundMusicSelect = document.getElementById("backgroundMusicSelect");
     var playModeSelect = document.getElementById("playModeSelect");
+    var sendSoundToggle = document.getElementById("sendSoundToggle");
 
     // 弹窗先播放退场动画再隐藏；动画期间重新打开会撤销本次关闭。
     function closeOverlayAnimated(overlayEl, onClosed) {
@@ -2294,6 +2305,7 @@ document.addEventListener("DOMContentLoaded", function (event) {
         segTokenInput.placeholder = mskToken ? "留空保持当前 Token" : "Misskey API Token";
         if (backgroundMusicSelect) backgroundMusicSelect.value = activeBackgroundMusic;
         if (playModeSelect) playModeSelect.value = activePlayMode;
+        if (sendSoundToggle) sendSoundToggle.checked = sendSoundEnabled;
         settingsStatus.textContent = "";
         settingsStatus.className = "op-status";
     }
@@ -2311,6 +2323,13 @@ document.addEventListener("DOMContentLoaded", function (event) {
             if (activePlayMode !== "single" && activeBackgroundMusic !== "none" && !radioButton.checked) {
                 playBackgroundMusic();
             }
+        });
+    }
+    if (sendSoundToggle) {
+        sendSoundToggle.checked = sendSoundEnabled;
+        sendSoundToggle.addEventListener("change", function() {
+            sendSoundEnabled = this.checked === true;
+            localStorage.setItem(sendSoundStorageKey, sendSoundEnabled ? "1" : "0");
         });
     }
 

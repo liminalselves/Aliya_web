@@ -1050,7 +1050,9 @@ body {
     font-size: 1.35rem;
 }
 
-.player-compose-row .loader {
+/* 等待浮层挂在输入区最外层：inset:0 铺满整个输入区域（含发送按钮行与内边距），
+   与底层元素零对齐依赖，compose row 的边框和圆角不会从卡片边缘露出。 */
+#waitImg {
     position: absolute;
     z-index: 2;
     inset: 0;
@@ -1062,7 +1064,7 @@ body {
     border-radius: 0;
 }
 
-.player-compose-row .wait-clock {
+#waitImg .wait-clock {
     flex: none;
     width: auto;
     height: min(80%, 9rem);
@@ -1278,6 +1280,7 @@ body {
 
 /* 玩家输入区域 */
 .player-input-area {
+    position: relative;
     display: flex;
     flex-direction: column;
     align-items: center;
