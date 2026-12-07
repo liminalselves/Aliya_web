@@ -24,9 +24,9 @@ Aliya Web 是一个面向 Misskey Agent 的本地 Web 前端与 Flask 代理服�
 
 ```text
 Aliya_web/
-├── index.html                 # Flask 默认入口
-├── index-p.html               # 桌面端页面
-├── index-m.html               # 移动端页面
+├── templates/
+│   ├── desktop.html           # 桌面端 UI 模板（由 `/` 按 UA 自动选择）
+│   └── mobile.html            # 移动端 UI 模板（由 `/` 按 UA 自动选择）
 ├── misskey_server.py          # 推荐启动入口
 ├── misskey__agent_server.py   # Flask 应用与 Misskey API 代理
 ├── css/                       # 页面样式
@@ -89,7 +89,7 @@ $env:ALIYA_DEBUG = "0"
 python misskey_server.py
 ```
 
-启动后访问 `http://127.0.0.1:4000/`。首次使用时，在页面的 `Settings` 中完成 Misskey 授权或填写 Token。
+启动后访问 `http://127.0.0.1:4000/`（服务端会根据浏览器 User-Agent / Client Hints 自动选择桌面端或移动端 UI，不再依赖 `/index-p.html` 或 `/index-m.html`；调试时也可通过 `/?view=pc` 或 `/?view=mobile` 强制切换）。首次使用时，在页面的 `Settings` 中完成 Misskey 授权或填写 Token。
 
 ## 页面说明
 
@@ -101,7 +101,9 @@ python misskey_server.py
 - msk 实例源由启动参数控制（见「启动」一节），后端 `MSK_ORIGIN` 与前端 `/js/config.js` 动态路由都来源于它。
 - 前端默认使用同源 API，也就是请求当前站点下的 `/api/*`。如需前后端分离部署，可以在页面脚本加载前设置 `window.ALIYA_API_BASE = "https://你的后端域名"`。
 - Misskey Token 由页面提交到本地 Flask 服务，不应写入源码、README 或日志。
-- 后端默认只监听 `127.0.0.1`，如需局域网访问，请明确设置 `ALIYA_HOST` 并配置防火墙及访问控制。
+- 后端默认只监听 `127.0.0.1`（`misskey_server.py` 与 `misskey__agent_server.py` 均如此），生产环境（含 `gunicorn`）必须仅绑定 `127.0.0.1:4000` 并通过 HTTPS 反向代理（如 nginx :443）对外提供服务，禁止将应用端口直接暴露到公网。
+- 应用层默认拒绝公网非加密 HTTP 直连（如需局域网明文调试，需显式设置 `ALIYA_ALLOW_INSECURE_DIRECT=1`）；所有受保护 API 均会向 Misskey `/api/i` 校验 Token 有效性并校验经 `/api/validate_token` 签发的 `HttpOnly` 会话绑定 Cookie（`aliya_session`）。
+- 生产多进程部署（如 `gunicorn -w N`）建议显式配置 `ALIYA_SESSION_SECRET`；若发生 Token 泄露，除立即在 Misskey 侧吊销/轮换外，还可通过 `ALIYA_REVOKED_TOKEN_HASHES`（逗号分隔 SHA-256 摘要）或 `ALIYA_DENIED_USER_IDS` 在服务端立即封禁。
 - 当前服务会在进程内维护部分会话、消息和元数据缓存，重启服务后本地运行态缓存可能被清空。
 
 ## 常见问题

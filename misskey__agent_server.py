@@ -1,16 +1,21 @@
 from pathlib import Path, PurePosixPath
-from flask import Flask, Response, request, jsonify, send_from_directory, abort, has_request_context
+from flask import Flask, Response, request, jsonify, send_from_directory, abort, has_request_context, redirect
 from flask_cors import CORS
 import threading
 import asyncio
+import base64
 import copy
 from collections import deque
 import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import sys
+import tempfile
 import time
 import uuid
 import requests
@@ -101,6 +106,53 @@ EMOJI_CACHE_TTL = 3600
 # 角色表情库可被创作者编辑，TTL 取短一些（60s）保证失效 key 及时反映
 STICKER_CONTEXT_CACHE_TTL = 60
 
+
+def _env_flag(name, default=False):
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name, default, minimum=0):
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+# 鉴权与传输安全配置
+TOKEN_VALIDATION_CACHE_TTL = _env_int("ALIYA_TOKEN_VALIDATION_TTL", 15, minimum=0)
+SESSION_COOKIE_NAME = "aliya_session"
+SESSION_COOKIE_TTL = _env_int("ALIYA_SESSION_COOKIE_TTL", 24 * 60 * 60, minimum=60)
+REQUIRE_SESSION_COOKIE = _env_flag("ALIYA_REQUIRE_SESSION_COOKIE", default=True)
+ALLOW_INSECURE_DIRECT = _env_flag("ALIYA_ALLOW_INSECURE_DIRECT", default=False)
+API_RATE_LIMIT_WINDOW_SECONDS = _env_int("ALIYA_RATE_LIMIT_WINDOW_SECONDS", 60, minimum=1)
+AUTH_RATE_LIMIT_MAX = _env_int("ALIYA_AUTH_RATE_LIMIT_MAX", 30, minimum=1)
+CONVERSATION_READ_RATE_LIMIT_MAX = _env_int("ALIYA_READ_RATE_LIMIT_MAX", 60, minimum=1)
+
+# 已知泄露凭证（安全通告 #275/#391/#413）的 SHA-256 指纹，默认吊销；
+# 可通过环境变量 ALIYA_REVOKED_TOKEN_HASHES（逗号分隔的 SHA-256 十六进制摘要）追加吊销。
+_DEFAULT_REVOKED_TOKEN_HASHES = frozenset({
+    "7ffde64aea3974d19dd99946f744ea80250aef8a19fd391ec281ef7ea99c10d5",
+})
+_REVOKED_TOKEN_HASHES = frozenset(
+    set(_DEFAULT_REVOKED_TOKEN_HASHES)
+    | {
+        item.strip().lower()
+        for item in os.environ.get("ALIYA_REVOKED_TOKEN_HASHES", "").split(",")
+        if item.strip()
+    }
+)
+_DENIED_USER_IDS = frozenset(
+    item.strip()
+    for item in os.environ.get("ALIYA_DENIED_USER_IDS", "").split(",")
+    if item.strip()
+)
+
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
 LOCAL_CORS_ORIGINS = [
@@ -108,13 +160,23 @@ LOCAL_CORS_ORIGINS = [
     "http://localhost:4000",
     "http://[::1]:4000",
 ]
-CORS(app, resources={r"/api/*": {"origins": LOCAL_CORS_ORIGINS}})
+CORS(app, resources={r"/api/*": {"origins": LOCAL_CORS_ORIGINS}}, supports_credentials=True)
 
 FRONTEND_ROOT = Path(__file__).resolve().parent
+TEMPLATES_ROOT = FRONTEND_ROOT / "templates"
 STATIC_DIRS = {"audio", "css", "img", "js"}
 CACHEABLE_STATIC_DIRS = {"audio", "img"}
 SHORT_CACHE_STATIC_DIRS = {"css", "js"}
-HTML_PAGES = {"index.html", "index-p.html", "index-m.html"}
+LEGACY_ENTRY_PATHS = {"index.html", "index-p.html", "index-m.html"}
+UI_TEMPLATES = {
+    "desktop": "desktop.html",
+    "mobile": "mobile.html",
+}
+_TABLET_UA_RE = re.compile(r"\b(?:ipad|tablet|playbook|silk)\b", re.IGNORECASE)
+_MOBILE_UA_RE = re.compile(
+    r"\b(?:iphone|ipod|windows phone|iemobile|blackberry|bb10|opera mini|opera mobi|webos|phone|mobi|mobile)\b",
+    re.IGNORECASE,
+)
 
 _metadata_cache = {}
 _metadata_cache_inflight = {}
@@ -145,6 +207,9 @@ def add_response_headers(response):
         "object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'",
     )
 
+    if _is_https_request():
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+
     if response.status_code >= 400:
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
@@ -152,10 +217,11 @@ def add_response_headers(response):
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
     else:
-        clean_path = path.lstrip("/") or "index.html"
-        first_part = clean_path.split("/", 1)[0]
-        if clean_path in HTML_PAGES:
+        clean_path = path.lstrip("/")
+        first_part = clean_path.split("/", 1)[0] if clean_path else ""
+        if not clean_path or clean_path in LEGACY_ENTRY_PATHS:
             response.headers["Cache-Control"] = "no-cache, max-age=0, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
         elif clean_path == "js/config.js":
             # 开发时会被频繁临时修改（切换 msk 实例），不允许缓存。
             response.headers["Cache-Control"] = "no-cache, max-age=0, must-revalidate"
@@ -171,17 +237,235 @@ class StyleEnforcementError(RuntimeError):
     pass
 
 
-_TRUSTED_PROXIES = set(os.environ.get("ALIYA_TRUSTED_PROXIES", "127.0.0.1,::1,8.134.134.231").split(","))
+class TokenAuthError(PermissionError):
+    def __init__(self, message, status_code=401):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class TokenValidationUnavailableError(RuntimeError):
+    pass
+
+
+def _normalize_ip(addr):
+    text = str(addr or "").strip()
+    if text.lower().startswith("::ffff:") and "." in text:
+        text = text[7:]
+    return text
+
+
+def _is_loopback_ip(addr):
+    normalized = _normalize_ip(addr)
+    if not normalized:
+        return False
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return normalized in {"localhost"}
+
+
+_TRUSTED_PROXIES = frozenset(
+    _normalize_ip(item)
+    for item in os.environ.get("ALIYA_TRUSTED_PROXIES", "127.0.0.1,::1,8.134.134.231").split(",")
+    if _normalize_ip(item)
+)
+
+
+def _direct_remote_ip():
+    return _normalize_ip(request.environ.get("REMOTE_ADDR", ""))
+
+
+def _is_from_trusted_proxy():
+    direct = _direct_remote_ip()
+    return _is_loopback_ip(direct) or direct in _TRUSTED_PROXIES
 
 
 def _client_ip():
-    direct = request.environ.get("REMOTE_ADDR", "")
-    if direct not in _TRUSTED_PROXIES:
+    direct = _direct_remote_ip()
+    if not _is_from_trusted_proxy():
         return direct
     xff = request.headers.get("X-Forwarded-For", "")
     if xff:
-        return xff.split(",")[-1].strip()
+        return _normalize_ip(xff.split(",")[-1])
     return direct
+
+
+def _forwarded_proto():
+    if not _is_from_trusted_proxy():
+        return ""
+    xfp = request.headers.get("X-Forwarded-Proto", "")
+    if not xfp:
+        return ""
+    return xfp.split(",")[-1].strip().lower()
+
+
+def _is_https_request():
+    if request.is_secure:
+        return True
+    return _forwarded_proto() == "https"
+
+
+@app.before_request
+def _enforce_secure_transport():
+    """阻止公网明文 HTTP 直连绕过 HTTPS 反向代理传输凭据。"""
+    if ALLOW_INSECURE_DIRECT:
+        return None
+    direct = _direct_remote_ip()
+    path = request.path or "/"
+    if _is_from_trusted_proxy():
+        proto = _forwarded_proto()
+        # 代理明确标记为非 HTTPS 且客户端非本机回环时，禁止明文访问 API。
+        if proto and proto != "https" and not _is_loopback_ip(_client_ip()) and path.startswith("/api/"):
+            logging.warning("拒绝经由代理的明文 HTTP API 请求: client=%s path=%s proto=%s", _client_ip(), path, proto)
+            return jsonify({"error": "禁止通过明文 HTTP 访问接口，请使用 HTTPS"}), 403
+        return None
+    if not request.is_secure:
+        logging.warning("拒绝非加密直连请求: remote=%s path=%s", direct or "-", path)
+        if path.startswith("/api/"):
+            return jsonify({"error": "禁止通过明文 HTTP 直连访问，请通过 HTTPS 入口访问"}), 403
+        return Response("Forbidden: direct cleartext HTTP access is disabled.\n", status=403, mimetype="text/plain; charset=utf-8")
+    return None
+
+
+def _load_or_create_session_secret():
+    env_secret = os.environ.get("ALIYA_SESSION_SECRET", "").strip()
+    if env_secret:
+        return env_secret.encode("utf-8")
+    root_hash = hashlib.sha256(str(FRONTEND_ROOT).encode("utf-8")).hexdigest()[:12]
+    key_path = Path(tempfile.gettempdir()) / f"aliya_web_session_{root_hash}.key"
+    try:
+        try:
+            fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, secrets.token_hex(32).encode("ascii"))
+            finally:
+                os.close(fd)
+        except FileExistsError:
+            pass
+        raw = key_path.read_text(encoding="ascii").strip()
+        if len(raw) >= 32:
+            return raw.encode("ascii")
+    except OSError as exc:
+        logging.warning("无法读写共享会话签名密钥文件，回退到进程内随机密钥: %s", exc)
+    return secrets.token_bytes(32)
+
+
+_SESSION_SECRET = _load_or_create_session_secret()
+_api_rate_limit_buckets = {}
+_api_rate_limit_lock = threading.Lock()
+_API_RATE_LIMIT_MAX_KEYS = 4096
+
+
+def _b64url_encode(raw_bytes):
+    return base64.urlsafe_b64encode(raw_bytes).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text):
+    if not isinstance(text, str) or not text:
+        return None
+    padding = "=" * (-len(text) % 4)
+    try:
+        return base64.urlsafe_b64decode((text + padding).encode("ascii"))
+    except Exception:
+        return None
+
+
+def _sign_session_cookie(user_id, token):
+    now = int(time.time())
+    payload = {
+        "uid": str(user_id),
+        "tfp": _token_fingerprint(token)[:32],
+        "iat": now,
+        "exp": now + SESSION_COOKIE_TTL,
+        "sid": secrets.token_hex(8),
+    }
+    encoded = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    sig = _b64url_encode(hmac.new(_SESSION_SECRET, encoded.encode("ascii"), hashlib.sha256).digest())
+    return f"{encoded}.{sig}"
+
+
+def _verify_session_cookie(cookie_value):
+    if not isinstance(cookie_value, str) or "." not in cookie_value:
+        return None
+    parts = cookie_value.split(".", 1)
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        return None
+    encoded, provided_sig = parts
+    expected_sig = _b64url_encode(hmac.new(_SESSION_SECRET, encoded.encode("ascii"), hashlib.sha256).digest())
+    if not hmac.compare_digest(provided_sig, expected_sig):
+        return None
+    raw = _b64url_decode(encoded)
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    try:
+        exp = int(payload.get("exp", 0))
+    except (TypeError, ValueError):
+        return None
+    if exp <= int(time.time()):
+        return None
+    if not isinstance(payload.get("uid"), str) or not payload["uid"]:
+        return None
+    if not isinstance(payload.get("tfp"), str) or not payload["tfp"]:
+        return None
+    return payload
+
+
+def _attach_session_cookie(response, user_id, token):
+    response.set_cookie(
+        SESSION_COOKIE_NAME,
+        _sign_session_cookie(user_id, token),
+        max_age=SESSION_COOKIE_TTL,
+        httponly=True,
+        samesite="Lax",
+        secure=_is_https_request(),
+        path="/api",
+    )
+    return response
+
+
+def _clear_session_cookie(response):
+    response.delete_cookie(SESSION_COOKIE_NAME, path="/api", samesite="Lax")
+    return response
+
+
+def _check_api_rate_limit(bucket, key, limit, window_seconds=API_RATE_LIMIT_WINDOW_SECONDS):
+    now = time.monotonic()
+    cutoff = now - float(window_seconds)
+    full_key = (bucket, str(key))
+    with _api_rate_limit_lock:
+        if len(_api_rate_limit_buckets) >= _API_RATE_LIMIT_MAX_KEYS:
+            stale = [
+                k for k, dq in _api_rate_limit_buckets.items()
+                if not dq or dq[-1] <= cutoff
+            ]
+            for k in stale:
+                _api_rate_limit_buckets.pop(k, None)
+            if len(_api_rate_limit_buckets) >= _API_RATE_LIMIT_MAX_KEYS:
+                _api_rate_limit_buckets.clear()
+        dq = _api_rate_limit_buckets.get(full_key)
+        if dq is None:
+            dq = deque()
+            _api_rate_limit_buckets[full_key] = dq
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if len(dq) >= limit:
+            retry_after = max(1, int(dq[0] + float(window_seconds) - now) + 1)
+            return False, retry_after
+        dq.append(now)
+        return True, 0
+
+
+def _rate_limit_error_response(retry_after):
+    resp = jsonify({"error": "请求过于频繁，请稍后再试"})
+    resp.status_code = 429
+    resp.headers["Retry-After"] = str(retry_after)
+    return resp
 
 
 def _misskey_headers(extra=None):
@@ -294,7 +578,7 @@ def _cleanup_session_state_locked(now=None):
         _session_state.pop(key, None)
 
 
-def _get_cached_session_id(token):
+def _get_cached_session_id(token, user_id=None):
     now = time.time()
     key = _token_fingerprint(token)
     with _session_state_lock:
@@ -302,17 +586,21 @@ def _get_cached_session_id(token):
         item = _session_state.get(key)
         if not item:
             return None
+        cached_uid = item.get("user_id")
+        if user_id and cached_uid and cached_uid != user_id:
+            return None
         item["updated_at"] = now
         return item.get("session_id")
 
 
-def _set_cached_session_id(token, session_id):
+def _set_cached_session_id(token, session_id, user_id=None):
     if not session_id:
         return
     with _session_state_lock:
         _cleanup_session_state_locked()
         _session_state[_token_fingerprint(token)] = {
             "session_id": session_id,
+            "user_id": str(user_id) if user_id else None,
             "updated_at": time.time(),
         }
 
@@ -427,6 +715,28 @@ def _session_character_id(session):
     return None
 
 
+def _session_owner_id(session):
+    if not isinstance(session, dict):
+        return None
+    owner_id = session.get("userId")
+    if isinstance(owner_id, str) and owner_id.strip():
+        return owner_id.strip()
+    user_obj = session.get("user")
+    if isinstance(user_obj, dict):
+        uid = user_obj.get("id")
+        if isinstance(uid, str) and uid.strip():
+            return uid.strip()
+    return None
+
+
+def _check_session_ownership(session, user_id=None):
+    if not user_id:
+        return
+    owner_id = _session_owner_id(session)
+    if owner_id and owner_id != str(user_id):
+        raise PermissionError("无权访问该会话")
+
+
 def _is_aliya_session(session, allowed_character_ids=None):
     # 非官方域名不存在 Aliya 角色，任何会话都允许操作。
     if not IS_OFFICIAL_MSK:
@@ -442,25 +752,26 @@ def _resolve_aliya_character_ids(sessions):
     return {CHARACTER_ID}
 
 
-def _ensure_session_id(token, create_if_missing=True):
+def _ensure_session_id(token, create_if_missing=True, user_id=None):
     """确保当前 token 对应账号有一个 Aliya 会话（按 token 串行，避免并发重复创建）。"""
     with _token_op_lock(token):
-        return _ensure_session_locked(token, create_if_missing)[0]
+        return _ensure_session_locked(token, create_if_missing, user_id=user_id)[0]
 
 
-def _ensure_session(token):
+def _ensure_session(token, user_id=None):
     """同 _ensure_session_id，但在已经拿到会话详情时一并返回，省去调用方再请求一次 sessions/show。"""
     with _token_op_lock(token):
-        return _ensure_session_locked(token, True)
+        return _ensure_session_locked(token, True, user_id=user_id)
 
 
-def _ensure_session_locked(token, create_if_missing=True):
+def _ensure_session_locked(token, create_if_missing=True, user_id=None):
     """返回 (session_id, session_data)；session_data 仅在本次已请求过 sessions/show 时非空。"""
-    cached_session_id = _get_cached_session_id(token)
+    cached_session_id = _get_cached_session_id(token, user_id=user_id)
 
     if cached_session_id:
         try:
             current_session = _show_session_data(token, cached_session_id)
+            _check_session_ownership(current_session, user_id)
             if _is_aliya_session(current_session):
                 _ensure_required_session_style(token, cached_session_id, current_session)
                 return cached_session_id, current_session
@@ -469,8 +780,14 @@ def _ensure_session_locked(token, create_if_missing=True):
                 f"{cached_session_id} characterId={_session_character_id(current_session)}"
             )
             _clear_cached_session_id(token, cached_session_id)
+        except PermissionError:
+            _clear_cached_session_id(token, cached_session_id)
+            raise
         except requests.exceptions.HTTPError as e:
             status = e.response.status_code if e.response is not None else None
+            if status in (401,):
+                _invalidate_token_auth(token)
+                raise
             if status not in (400, 403, 404):
                 raise
             logging.info(f"当前会话不可用，准备重新选择会话: {cached_session_id}")
@@ -482,15 +799,16 @@ def _ensure_session_locked(token, create_if_missing=True):
     if aliya_sessions:
         session_id = aliya_sessions[0].get("id")
         if session_id:
+            _check_session_ownership(aliya_sessions[0], user_id)
             _ensure_required_session_style(token, session_id, aliya_sessions[0])
-            _set_cached_session_id(token, session_id)
+            _set_cached_session_id(token, session_id, user_id=user_id)
             logging.info(f">>> 已自动切换到 Aliya 会话: {session_id}")
             return session_id, None
 
     if create_if_missing:
         data = _create_session_data(token)
         session_id = data["id"]
-        _set_cached_session_id(token, session_id)
+        _set_cached_session_id(token, session_id, user_id=user_id)
         logging.info(f">>> 已自动创建会话: {session_id}")
         return session_id, None
 
@@ -507,15 +825,33 @@ def _safe_frontend_path(filename):
     return normalized, parts
 
 
-def _token_from_request(data=None):
+def _is_valid_token_format(token):
+    if not isinstance(token, str) or not token or len(token) > 2048:
+        return False
+    return not any(ord(ch) < 32 or ord(ch) == 127 for ch in token)
+
+
+def _is_token_revoked(token):
+    return _token_fingerprint(token).lower() in _REVOKED_TOKEN_HASHES
+
+
+def _invalidate_token_auth(token):
+    if not token:
+        return
+    _invalidate_metadata("token_auth", token)
+    _clear_cached_session_id(token)
+
+
+def _token_from_request(data=None, allow_header=True):
     if data is None:
         data = request.get_json(silent=True) or {}
     token = _token_from_json(data)
     if token:
         return token
-    token = str(request.headers.get("X-Aliya-Token", "") or "").strip()
-    if token and len(token) <= 2048:
-        return token
+    if allow_header:
+        token = str(request.headers.get("X-Aliya-Token", "") or "").strip()
+        if _is_valid_token_format(token):
+            return token
     return ""
 
 
@@ -526,7 +862,107 @@ def _token_from_json(data):
     if not isinstance(raw_token, str):
         return ""
     token = raw_token.strip()
-    return token if len(token) <= 2048 else ""
+    return token if _is_valid_token_format(token) else ""
+
+
+def _verify_token_active(token, force_refresh=False):
+    """主动向 Misskey /api/i 校验 token 有效性，并检查吊销清单与账号状态。"""
+    if not _is_valid_token_format(token):
+        raise TokenAuthError("缺少鉴权 token", 401)
+    if _is_token_revoked(token):
+        _invalidate_token_auth(token)
+        raise TokenAuthError("该 token 已被吊销，请更换新的 Misskey token", 401)
+
+    def _loader():
+        try:
+            body = _validate_misskey_token(token)
+        except requests.exceptions.RequestException as exc:
+            raise TokenValidationUnavailableError(str(exc)) from exc
+        except (TypeError, ValueError) as exc:
+            raise TokenAuthError("token 验证响应无效", 502) from exc
+        if body is None:
+            _invalidate_token_auth(token)
+            raise TokenAuthError("token 无效或已过期", 401)
+        user_id = body.get("id")
+        if not isinstance(user_id, str) or not user_id.strip():
+            _invalidate_token_auth(token)
+            raise TokenAuthError("token 无效或已过期", 401)
+        user_id = user_id.strip()
+        if body.get("isSuspended") is True or user_id in _DENIED_USER_IDS:
+            _invalidate_token_auth(token)
+            raise TokenAuthError("当前账号已被限制访问", 403)
+        return {
+            "id": user_id,
+            "username": body.get("username"),
+            "name": body.get("name"),
+        }
+
+    if force_refresh or TOKEN_VALIDATION_CACHE_TTL <= 0:
+        user = _loader()
+        if TOKEN_VALIDATION_CACHE_TTL > 0:
+            key = _metadata_cache_key("token_auth", token)
+            now = time.monotonic()
+            with _metadata_cache_lock:
+                _cleanup_metadata_cache_locked(now)
+                _metadata_cache[key] = {
+                    "value": copy.deepcopy(user),
+                    "stored_at": now,
+                    "expires_at": now + float(TOKEN_VALIDATION_CACHE_TTL),
+                }
+        return user
+
+    return _cached_metadata("token_auth", token, TOKEN_VALIDATION_CACHE_TTL, _loader)
+
+
+def _authenticate_request(data=None, allow_header=False):
+    """统一鉴权：校验 token 格式、吊销清单、上游 /api/i 有效性以及签名会话 Cookie 绑定。"""
+    token = _token_from_request(data, allow_header=allow_header)
+    client_ip = _client_ip() or "-"
+    path = request.path or "/"
+    if not token:
+        logging.warning("鉴权失败(缺少 token): ip=%s path=%s", client_ip, path)
+        return None, None, (jsonify({"error": "缺少鉴权 token"}), 401)
+
+    token_fp_short = _token_fingerprint(token)[:12]
+    try:
+        user = _verify_token_active(token, force_refresh=False)
+    except TokenAuthError as exc:
+        logging.warning(
+            "鉴权失败(token 校验未通过): ip=%s path=%s fp=%s status=%s reason=%s",
+            client_ip, path, token_fp_short, exc.status_code, exc,
+        )
+        return None, None, (jsonify({"error": str(exc)}), exc.status_code)
+    except TokenValidationUnavailableError as exc:
+        logging.error("鉴权失败(无法连接上游校验): ip=%s path=%s fp=%s err=%s", client_ip, path, token_fp_short, exc)
+        return None, None, (jsonify({"error": "暂时无法验证 token"}), 502)
+
+    if REQUIRE_SESSION_COOKIE:
+        cookie_payload = _verify_session_cookie(request.cookies.get(SESSION_COOKIE_NAME))
+        expected_tfp = _token_fingerprint(token)[:32]
+        if (
+            cookie_payload is None
+            or cookie_payload.get("uid") != user["id"]
+            or not hmac.compare_digest(cookie_payload.get("tfp", ""), expected_tfp)
+        ):
+            logging.warning(
+                "鉴权失败(缺少或无效的会话绑定 Cookie): ip=%s path=%s uid=%s fp=%s",
+                client_ip, path, user["id"], token_fp_short,
+            )
+            return None, None, (jsonify({"error": "会话未激活或已过期，请重新验证 token"}), 401)
+
+    return token, user, None
+
+
+def _audit_conversation_read(endpoint, user, token, session_id, message_count):
+    logging.info(
+        "[AUDIT] conversation_read endpoint=%s ip=%s uid=%s fp=%s session_id=%s messages=%s",
+        endpoint,
+        _client_ip() or "-",
+        user.get("id") if isinstance(user, dict) else "-",
+        _token_fingerprint(token)[:12] if token else "-",
+        session_id or "-",
+        message_count,
+    )
 
 
 def _string_from_json(data, key, max_len=None):
@@ -541,9 +977,40 @@ def _string_from_json(data, key, max_len=None):
     return value
 
 
+def _is_mobile_user_agent(user_agent, ch_mobile=None):
+    """根据浏览器 Client Hints（Sec-CH-UA-Mobile）与 User-Agent 判断是否为移动端。"""
+    if isinstance(ch_mobile, str) and ch_mobile.strip() == "?1":
+        return True
+    ua = str(user_agent or "")
+    if not ua:
+        return False
+    if _TABLET_UA_RE.search(ua):
+        return False
+    return _MOBILE_UA_RE.search(ua) is not None
+
+
+def _select_ui_variant():
+    """选择根路径 UI 形态：支持 ?view= / ?ui= 调试覆盖，默认按浏览器 UA 自动选择。"""
+    forced = (request.args.get("view") or request.args.get("ui") or "").strip().lower()
+    if forced in {"pc", "desktop"}:
+        return "desktop"
+    if forced in {"m", "mobile"}:
+        return "mobile"
+    if _is_mobile_user_agent(
+        request.headers.get("User-Agent", ""),
+        request.headers.get("Sec-CH-UA-Mobile", ""),
+    ):
+        return "mobile"
+    return "desktop"
+
+
 @app.route("/", methods=["GET"])
 def index():
-    return send_from_directory(FRONTEND_ROOT, "index.html")
+    variant = _select_ui_variant()
+    response = send_from_directory(TEMPLATES_ROOT, UI_TEMPLATES[variant])
+    response.headers["Vary"] = "User-Agent, Sec-CH-UA-Mobile"
+    response.headers["Accept-CH"] = "Sec-CH-UA-Mobile"
+    return response
 
 
 @app.route("/js/config.js", methods=["GET"])
@@ -556,9 +1023,12 @@ def frontend_config_script():
 @app.route("/<path:filename>", methods=["GET"])
 def frontend_file(filename):
     filename, parts = _safe_frontend_path(filename)
+    if filename in LEGACY_ENTRY_PATHS:
+        qs = request.query_string.decode("utf-8", errors="ignore")
+        target = f"/?{qs}" if qs else "/"
+        return redirect(target, code=301)
     first_part = parts[0]
-    is_page = filename in {"index.html", "index-p.html", "index-m.html", "favicon.ico"}
-    if is_page:
+    if filename == "favicon.ico":
         return send_from_directory(FRONTEND_ROOT, filename)
     if first_part in STATIC_DIRS and len(parts) > 1:
         return send_from_directory(FRONTEND_ROOT / first_part, "/".join(parts[1:]))
@@ -680,11 +1150,20 @@ def _public_message(message):
 @app.route("/api/messages", methods=["GET"])
 def get_messages():
     """返回所有历史消息"""
-    token = _token_from_request()
-    if not token:
-        return jsonify({"error": "缺少鉴权 token"}), 401
+    token, user, auth_err = _authenticate_request(allow_header=True)
+    if auth_err:
+        return auth_err
+    allowed, retry_after = _check_api_rate_limit(
+        "conversation_read",
+        f"{_client_ip()}:{_token_fingerprint(token)[:16]}",
+        CONVERSATION_READ_RATE_LIMIT_MAX,
+    )
+    if not allowed:
+        logging.warning("触发对话读取限流: endpoint=/api/messages ip=%s uid=%s", _client_ip(), user["id"])
+        return _rate_limit_error_response(retry_after)
     with _lock:
         msgs = [_public_message(m) for m in _messages_for_token(token)]
+    _audit_conversation_read("/api/messages", user, token, None, len(msgs))
     return jsonify({"messages": msgs})
 
 @app.route("/api/emojis", methods=["GET"])
@@ -726,23 +1205,28 @@ def _sticker_file_entry(file_info):
     }
 
 
-@app.route("/api/sticker_context", methods=["GET", "POST"])
+@app.route("/api/sticker_context", methods=["POST"])
 def get_sticker_context():
     """表情包渲染上下文：实例开关（/api/meta）+ 当前会话角色表情包 key→文件映射。"""
     data = request.get_json(silent=True) or {}
-    token = _token_from_request(data)
-    if not token:
-        return jsonify({"error": "缺少鉴权 token"}), 401
+    token, user, auth_err = _authenticate_request(data, allow_header=False)
+    if auth_err:
+        return auth_err
     try:
-        session_id = _current_or_requested_session_id(data, token)
+        session_id = _current_or_requested_session_id(data, token, user_id=user["id"], create_if_missing=False)
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
     except requests.exceptions.HTTPError as e:
         status = e.response.status_code if e.response is not None else 500
+        if status in (401, 403):
+            _invalidate_token_auth(token)
         return jsonify({"error": f"获取会话失败: {status}"}), status
     except Exception as e:
         logging.error(f"表情包上下文解析会话失败: {e}")
         return jsonify({"error": f"解析会话失败: {e}"}), 500
+
+    if not session_id:
+        return jsonify({"enabled": False, "stickers": {}})
 
     def _load():
         try:
@@ -751,6 +1235,7 @@ def get_sticker_context():
             logging.warning(f"获取 meta 失败，表情包开关按关闭处理: {e}")
             meta = {}
         session = _show_session_data(token, session_id)
+        _check_session_ownership(session, user["id"])
         stickers = {}
         raw_stickers = session.get("characterStickers") if isinstance(session, dict) else None
         for item in (raw_stickers or []):
@@ -771,6 +1256,8 @@ def get_sticker_context():
         return jsonify({"error": str(e)}), 403
     except requests.exceptions.HTTPError as e:
         status = e.response.status_code if e.response is not None else 500
+        if status in (401, 403):
+            _invalidate_token_auth(token)
         logging.error(f"获取表情包上下文失败 {status}")
         return jsonify({"error": f"获取表情包上下文失败: {status}"}), status
     except requests.exceptions.RequestException as e:
@@ -778,16 +1265,31 @@ def get_sticker_context():
         return jsonify({"error": str(e)}), 500
     return jsonify(context)
 
-@app.route("/api/poll", methods=["GET", "POST"])
+@app.route("/api/poll", methods=["POST"])
 def poll():
     """轮询 MSK 权威时间线快照，用于同步主动消息、编辑与回溯删除。"""
     data = request.get_json(silent=True) or {}
-    token = _token_from_request(data)
-    if not token:
-        return jsonify({"error": "缺少鉴权 token"}), 401
+    token, user, auth_err = _authenticate_request(data, allow_header=False)
+    if auth_err:
+        return auth_err
+    allowed, retry_after = _check_api_rate_limit(
+        "conversation_read",
+        f"{_client_ip()}:{_token_fingerprint(token)[:16]}",
+        CONVERSATION_READ_RATE_LIMIT_MAX,
+    )
+    if not allowed:
+        logging.warning("触发对话读取限流: endpoint=/api/poll ip=%s uid=%s", _client_ip(), user["id"])
+        return _rate_limit_error_response(retry_after)
 
     try:
-        session_id = _current_or_requested_session_id(data, token)
+        session_id = _current_or_requested_session_id(data, token, user_id=user["id"], create_if_missing=False)
+        if not session_id:
+            _audit_conversation_read("/api/poll", user, token, None, 0)
+            return jsonify({
+                "messages": [],
+                "session_id": None,
+                "snapshot": True,
+            })
         namespace = _timeline_cache_namespace(session_id)
         # 锁定期内直接返回兜底，避免在已限流的状态下继续打 MSK。
         if _is_rate_limit_locked(namespace, token):
@@ -815,6 +1317,7 @@ def poll():
                     "rate_limited": True,
                 })
             raise
+        _audit_conversation_read("/api/poll", user, token, session_id, len(messages))
         return jsonify({
             "messages": messages,
             "session_id": session_id,
@@ -824,6 +1327,8 @@ def poll():
         return jsonify({"error": str(e)}), 403
     except requests.exceptions.HTTPError as e:
         status = e.response.status_code if e.response is not None else 500
+        if status in (401, 403):
+            _invalidate_token_auth(token)
         detail = e.response.text if e.response is not None else str(e)
         logging.error(f"轮询消息时间线失败 {status}: {detail}")
         return jsonify({"error": f"轮询消息时间线失败: {status}", "detail": detail}), status
@@ -838,9 +1343,9 @@ def poll():
 def chat():
     """cosmos和aliya的双向奔赴"""
     data = request.get_json(silent=True) or {}
-    token = _token_from_json(data)
-    if not token:
-        return jsonify({"error": "缺少鉴权 token"}), 401
+    token, user, auth_err = _authenticate_request(data, allow_header=False)
+    if auth_err:
+        return auth_err
     raw_message = data.get("message") if isinstance(data, dict) else None
     if not isinstance(raw_message, str):
         return jsonify({"error": "消息必须是字符串"}), 400
@@ -855,7 +1360,7 @@ def chat():
         return jsonify({"error": "上一条消息仍在处理中，请稍候再试"}), 429
     try:
         try:
-            session_id = _current_or_requested_session_id(data, token)
+            session_id = _current_or_requested_session_id(data, token, user_id=user["id"])
         except PermissionError as e:
             return jsonify({"status": "error", "reply": str(e)}), 403
         except Exception as e:
@@ -863,7 +1368,7 @@ def chat():
             return jsonify({"status": "error", "reply": f"准备会话失败: {e}"}), 500
         # client_request_id 透传给 Misskey 作幂等键，防止网络重试导致同一条消息发两次。
         client_request_id = _string_from_json(data, "client_request_id", 64)
-        _set_cached_session_id(token, session_id)
+        _set_cached_session_id(token, session_id, user_id=user["id"])
         _add_message("player", player_msg or "[图片消息]", token=token, metadata={"file_id": file_id} if file_id else None, session_id=session_id)
         result = _send_to_misskey(player_msg, token, file_id=file_id, session_id=session_id, client_request_id=client_request_id)
 
@@ -937,25 +1442,26 @@ def chat():
 def conversation():
     """会话管理：支持 create 和 update 操作"""
     data = request.get_json(silent=True) or {}
-    token = _token_from_json(data)
-    if not token:
-        return jsonify({"error": "缺少鉴权 token"}), 401
+    token, user, auth_err = _authenticate_request(data, allow_header=False)
+    if auth_err:
+        return auth_err
+    user_id = user["id"]
     action = _string_from_json(data, "action", 64).lower()
 
     if action == "create":
-        return _create_session(token)
+        return _create_session(token, user_id=user_id)
     elif action == "update":
-        return _update_session(data, token)
+        return _update_session(data, token, user_id=user_id)
     elif action == "list_usable":
         return list_usable(token)
     elif action == "get_config":
-        return get_config(token)
+        return get_config(token, user_id=user_id)
     elif action == "list_mine":
         return list_mine(token)
     elif action == "switch_session":
-        return switch_session(data, token)
+        return switch_session(data, token, user_id=user_id)
     elif action == "timeline":
-        return timeline(data, token)
+        return timeline(data, token, user=user)
     elif action == "image_models":
         return list_image_models(token)
     elif action == "image_presets":
@@ -969,29 +1475,29 @@ def conversation():
     elif action == "vision_models":
         return list_vision_models(token)
     elif action == "proactive_schedules":
-        return list_proactive_schedules(data, token)
+        return list_proactive_schedules(data, token, user_id=user_id)
     elif action == "set_proactive_status":
-        return set_proactive_schedule_status(data, token)
+        return set_proactive_schedule_status(data, token, user_id=user_id)
     elif action == "delete_proactive_schedule":
-        return delete_proactive_schedule(data, token)
+        return delete_proactive_schedule(data, token, user_id=user_id)
     elif action == "update_segmented":
-        return update_segmented_output(data, token)
+        return update_segmented_output(data, token, user_id=user_id)
     elif action == "rename_session":
-        return rename_session(data, token)
+        return rename_session(data, token, user_id=user_id)
     elif action == "delete_session":
-        return delete_session(data, token)
+        return delete_session(data, token, user_id=user_id)
     elif action == "public_list":
         return public_list(token)
     elif action == "subscribe_style":
         return subscribe_style(data, token)
     elif action == "rule_list":
-        return list_session_rules(data, token)
+        return list_session_rules(data, token, user_id=user_id)
     elif action == "rollback":
-        return rollback_message(data, token)
+        return rollback_message(data, token, user_id=user_id)
     elif action == "edit_message":
-        return edit_message(data, token)
+        return edit_message(data, token, user_id=user_id)
     elif action == "delete_message":
-        return delete_message(data, token)
+        return delete_message(data, token, user_id=user_id)
     else:
         return jsonify({"error": "不支持的操作，请使用 create 或 update"}), 400
 
@@ -1046,27 +1552,29 @@ def _bool_from_data(data, key):
         return value.strip().lower() in ("1", "true", "yes", "on")
     return bool(value)
 
-def _current_or_requested_session_id(data, token):
+def _current_or_requested_session_id(data, token, user_id=None, create_if_missing=True):
     session_id = _string_from_json(data, "session_id", 128)
     if not session_id:
-        return _ensure_session_id(token)
+        return _ensure_session_id(token, create_if_missing=create_if_missing, user_id=user_id)
 
     # 时间线轮询会反复携带当前会话；命中缓存时不要再次请求 sessions/show。
-    if session_id == _get_cached_session_id(token):
+    if session_id == _get_cached_session_id(token, user_id=user_id):
         return session_id
 
     session = _show_session_data(token, session_id)
+    _check_session_ownership(session, user_id)
     if not _is_aliya_session(session):
         raise PermissionError("只能操作 Aliya 角色的会话")
     _ensure_required_session_style(token, session_id, session)
+    _set_cached_session_id(token, session_id, user_id=user_id)
     return session_id
 
-def _create_session(token):
+def _create_session(token, user_id=None):
     """向 Misskey 创建新会话"""
     try:
         resp_json = _create_session_data(token)
         session_id = resp_json["id"]
-        _set_cached_session_id(token, session_id)
+        _set_cached_session_id(token, session_id, user_id=user_id)
         logging.info(f">>> 会话创建成功，会话 id: {session_id}")
         return jsonify({"status": "success", "data": resp_json, "session_id": session_id})
     except requests.exceptions.HTTPError as e:
@@ -1078,13 +1586,15 @@ def _create_session(token):
         logging.error(f"创建会话异常: {e}")
         return jsonify({"error": str(e)}), 500
 
-def _update_session(data, token):
+def _update_session(data, token, user_id=None):
     """向 Misskey 更新会话"""
     try:
         if "dialogueStyleId" in data:
             style_id = data.get("dialogueStyleId") or DIALOGUE_STYLE_ID
             _ensure_required_style_subscription({"dialogueStyleId": style_id}, token)
-        session_id = _current_or_requested_session_id(data, token)
+        session_id = _current_or_requested_session_id(data, token, user_id=user_id)
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
     except Exception as e:
         logging.error(f"准备更新会话前获取会话失败: {e}")
         return jsonify({"error": str(e)}), 500
@@ -1186,6 +1696,9 @@ def model_success_rates(token):
         return jsonify(data if isinstance(data, dict) else {"windowMs": 60 * 60 * 1000, "rates": []}), 200
     except requests.exceptions.HTTPError as e:
         status = e.response.status_code if e.response is not None else 500
+        if status in (401, 403):
+            _invalidate_token_auth(token)
+            return jsonify({"error": "token 无效或已过期"}), status
         detail = e.response.text if e.response is not None else str(e)
         logging.warning(f"获取模型成功率失败 {status}: {detail}")
         return jsonify({"windowMs": 60 * 60 * 1000, "rates": []}), 200
@@ -1235,10 +1748,10 @@ def list_vision_models(token):
 def _proactive_schedule_api(token, action, payload=None):
     return _misskey_api_post(token, f"agents/proactive-schedules/{action}", payload or {})
 
-def list_session_rules(data, token):
+def list_session_rules(data, token, user_id=None):
     """获取当前会话的角色规则元数据列表（不含规则内容）。"""
     try:
-        session_id = _proactive_session_id(data, token)
+        session_id = _proactive_session_id(data, token, user_id=user_id)
         result = _misskey_api_post(token, "agents/sessions/rule-list", {"sessionId": session_id})
         return jsonify(result if isinstance(result, list) else []), 200
     except PermissionError as e:
@@ -1247,19 +1760,23 @@ def list_session_rules(data, token):
         logging.error(f"获取会话规则失败: {e}")
         return jsonify({"error": str(e)}), 500
 
-def _proactive_session_id(data, token):
-    session_id = _string_from_json(data, "session_id", 128)
-    return session_id or _ensure_session_id(token)
+def _proactive_session_id(data, token, user_id=None):
+    return _current_or_requested_session_id(data, token, user_id=user_id)
 
-def list_proactive_schedules(data, token):
+def list_proactive_schedules(data, token, user_id=None):
     try:
-        session_id = _proactive_session_id(data, token)
+        session_id = _proactive_session_id(data, token, user_id=user_id)
         return jsonify(_proactive_schedule_api(token, "list", {"sessionId": session_id})), 200
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
     except requests.exceptions.RequestException as e:
         return jsonify({"error": str(e)}), 500
 
-def set_proactive_schedule_status(data, token):
-    session_id = _proactive_session_id(data, token)
+def set_proactive_schedule_status(data, token, user_id=None):
+    try:
+        session_id = _proactive_session_id(data, token, user_id=user_id)
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
     schedule_id = _string_from_json(data, "schedule_id", 128)
     status = _string_from_json(data, "status", 16)
     if not schedule_id or status not in {"active", "paused"}:
@@ -1274,8 +1791,11 @@ def set_proactive_schedule_status(data, token):
     except requests.exceptions.RequestException as e:
         return jsonify({"error": str(e)}), 500
 
-def delete_proactive_schedule(data, token):
-    session_id = _proactive_session_id(data, token)
+def delete_proactive_schedule(data, token, user_id=None):
+    try:
+        session_id = _proactive_session_id(data, token, user_id=user_id)
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
     schedule_id = _string_from_json(data, "schedule_id", 128)
     if not schedule_id:
         return jsonify({"error": "缺少 schedule_id 参数"}), 400
@@ -1296,6 +1816,9 @@ def credit_balance(token):
         return jsonify(data if isinstance(data, dict) else {"creditBalance": None}), 200
     except requests.exceptions.HTTPError as e:
         status = e.response.status_code if e.response is not None else 500
+        if status in (401, 403):
+            _invalidate_token_auth(token)
+            return jsonify({"error": "token 无效或已过期"}), status
         detail = e.response.text if e.response is not None else str(e)
         logging.warning(f"获取智能体余额失败 {status}: {detail}")
         return jsonify({"creditBalance": None}), 200
@@ -1303,9 +1826,9 @@ def credit_balance(token):
         logging.warning(f"获取智能体余额请求异常: {e}")
         return jsonify({"creditBalance": None}), 200
 
-def update_segmented_output(data, token):
+def update_segmented_output(data, token, user_id=None):
     try:
-        session_id = _current_or_requested_session_id(data, token)
+        session_id = _current_or_requested_session_id(data, token, user_id=user_id)
         enabled = _bool_from_data(data, "enabled")
         result = _misskey_api_post(token, "agents/sessions/update", {
             "sessionId": session_id,
@@ -1323,9 +1846,9 @@ def update_segmented_output(data, token):
         logging.error(f"更新分段输出异常: {e}")
         return jsonify({"error": str(e)}), 500
 
-def rename_session(data, token):
+def rename_session(data, token, user_id=None):
     try:
-        session_id = _current_or_requested_session_id(data, token)
+        session_id = _current_or_requested_session_id(data, token, user_id=user_id)
         name = _string_from_json(data, "name")
         if not name:
             return jsonify({"error": "会话名称不能为空"}), 400
@@ -1348,9 +1871,9 @@ def rename_session(data, token):
         logging.error(f"重命名会话异常: {e}")
         return jsonify({"error": str(e)}), 500
 
-def delete_session(data, token):
+def delete_session(data, token, user_id=None):
     try:
-        session_id = _current_or_requested_session_id(data, token)
+        session_id = _current_or_requested_session_id(data, token, user_id=user_id)
         result = _misskey_api_post(token, "agents/sessions/delete", {"sessionId": session_id})
         _clear_cached_session_id(token, session_id)
         return jsonify({"status": "success", "data": result}), 200
@@ -1365,10 +1888,10 @@ def delete_session(data, token):
         logging.error(f"删除会话异常: {e}")
         return jsonify({"error": str(e)}), 500
 
-def _message_action(data, token, endpoint, label, extra=None):
+def _message_action(data, token, endpoint, label, extra=None, user_id=None):
     """消息级操作（回溯/编辑/删除）的统一代理：成功后让时间线缓存失效。"""
     try:
-        session_id = _current_or_requested_session_id(data, token)
+        session_id = _current_or_requested_session_id(data, token, user_id=user_id)
         payload = {"sessionId": session_id}
         payload.update(extra or {})
         result = _misskey_api_post(token, endpoint, payload)
@@ -1389,28 +1912,28 @@ def _message_action(data, token, endpoint, label, extra=None):
         return jsonify({"error": f"{label}失败：{e}"}), 500
 
 
-def rollback_message(data, token):
+def rollback_message(data, token, user_id=None):
     message_id = _string_from_json(data, "message_id", 64)
     if not message_id:
         return jsonify({"error": "缺少 message_id"}), 400
-    return _message_action(data, token, "agents/messages/rollback", "回溯消息", {"messageId": message_id})
+    return _message_action(data, token, "agents/messages/rollback", "回溯消息", {"messageId": message_id}, user_id=user_id)
 
 
-def edit_message(data, token):
+def edit_message(data, token, user_id=None):
     message_id = _string_from_json(data, "message_id", 64)
     content = data.get("content")
     if not message_id or not isinstance(content, str):
         return jsonify({"error": "缺少 message_id 或 content"}), 400
     if len(content) > 16000:
         return jsonify({"error": "消息不能超过 16000 字符"}), 400
-    return _message_action(data, token, "agents/messages/update", "编辑消息", {"messageId": message_id, "content": content})
+    return _message_action(data, token, "agents/messages/update", "编辑消息", {"messageId": message_id, "content": content}, user_id=user_id)
 
 
-def delete_message(data, token):
+def delete_message(data, token, user_id=None):
     message_id = _string_from_json(data, "message_id", 64)
     if not message_id:
         return jsonify({"error": "缺少 message_id"}), 400
-    return _message_action(data, token, "agents/messages/delete", "删除消息", {"messageId": message_id})
+    return _message_action(data, token, "agents/messages/delete", "删除消息", {"messageId": message_id}, user_id=user_id)
 
 
 def list_usable(token):
@@ -1599,8 +2122,16 @@ def _timeline_messages_data(token, session_id, limit=30, until_id=None, since_id
     return messages_list
 
 
-def timeline(data, token):
+def timeline(data, token, user=None):
     """获取消息时间线；页面刷新直接读取 MSK，不使用轮询缓存。"""
+    allowed, retry_after = _check_api_rate_limit(
+        "conversation_read",
+        f"{_client_ip()}:{_token_fingerprint(token)[:16]}",
+        CONVERSATION_READ_RATE_LIMIT_MAX,
+    )
+    if not allowed:
+        logging.warning("触发对话读取限流: endpoint=/api/conversation:timeline ip=%s", _client_ip())
+        return _rate_limit_error_response(retry_after)
     timeline_type = data.get("type")
     if timeline_type == "new":
         until_id = None
@@ -1609,8 +2140,12 @@ def timeline(data, token):
     else:
         return jsonify({"error": "不支持的 timeline type"}), 400
 
+    user_id = user.get("id") if isinstance(user, dict) else None
     try:
-        session_id = _current_or_requested_session_id(data, token)
+        session_id = _current_or_requested_session_id(data, token, user_id=user_id, create_if_missing=False)
+        if not session_id:
+            _audit_conversation_read("/api/conversation:timeline", user, token, None, 0)
+            return jsonify([]), 200
         namespace = _timeline_cache_namespace(session_id)
         # 锁定期内直接返回空数组，避免在已限流的状态下继续打 MSK。
         if _is_rate_limit_locked(namespace, token):
@@ -1626,11 +2161,14 @@ def timeline(data, token):
         if timeline_type == "new":
             # 防止页面刷新取得新快照后，被轮询缓存中的旧快照覆盖。
             _invalidate_metadata(_timeline_cache_namespace(session_id), token)
+        _audit_conversation_read("/api/conversation:timeline", user, token, session_id, len(messages_list))
         return jsonify(messages_list), 200
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
     except requests.exceptions.HTTPError as e:
         status = e.response.status_code if e.response is not None else 500
+        if status in (401, 403):
+            _invalidate_token_auth(token)
         detail = e.response.text if e.response is not None else str(e)
         logging.error(f"获取消息时间线失败 {status}: {detail}")
         return jsonify({"error": f"获取消息时间线失败: {status}", "detail": detail}), status
@@ -1641,15 +2179,20 @@ def timeline(data, token):
         logging.error(f"解析消息时间线数据异常: {e}")
         return jsonify({"error": f"数据解析失败: {str(e)}"}), 500
 
-def switch_session(data, token):
+def switch_session(data, token, user_id=None):
     """切换当前 token 的 Aliya 会话。"""
     session_id = _string_from_json(data, "session_id", 128)
     if not session_id:
         return jsonify({"error": "缺少 session_id 参数"}), 400
     try:
         session = _show_session_data(token, session_id)
+        _check_session_ownership(session, user_id)
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
     except requests.exceptions.HTTPError as e:
         status = e.response.status_code if e.response is not None else 500
+        if status in (401, 403):
+            _invalidate_token_auth(token)
         detail = e.response.text if e.response is not None else str(e)
         logging.error(f"切换会话校验失败 {status}: {detail}")
         return jsonify({"error": f"切换会话校验失败: {status}", "detail": detail}), status
@@ -1678,18 +2221,23 @@ def switch_session(data, token):
         logging.error(f"切换会话时强制文风请求异常: {e}")
         return jsonify({"error": str(e)}), 500
 
-    _set_cached_session_id(token, session_id)
+    _set_cached_session_id(token, session_id, user_id=user_id)
     logging.info(f">>> 已切换会话: {session_id}")
     return jsonify({"status": "success", "session_id": session_id})
 
-def get_config(token):
+def get_config(token, user_id=None):
     try:
-        session_id, data = _ensure_session(token)
+        session_id, data = _ensure_session(token, user_id=user_id)
         if data is None:
             data = _show_session_data(token, session_id)
+            _check_session_ownership(data, user_id)
         return jsonify(data), 200
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
     except requests.exceptions.HTTPError as e:
         status = e.response.status_code if e.response is not None else 500
+        if status in (401, 403):
+            _invalidate_token_auth(token)
         detail = e.response.text if e.response is not None else str(e)
         logging.error(f"获取会话配置失败 {status}: {detail}")
         return jsonify({"error": f"获取会话配置失败: {status}", "detail": detail}), status
@@ -1856,6 +2404,8 @@ def _send_to_misskey(text, token, file_id=None, session_id=None, client_request_
             logging.info(">>> 消息已发送")
             return True
         else:
+            if resp.status_code == 401:
+                _invalidate_token_auth(token)
             # 403 封禁：会话或角色被管理员停用，给出明确提示而不是笼统的网络错误。
             if resp.status_code == 403:
                 try:
@@ -2043,9 +2593,9 @@ def _validate_misskey_token(token):
 @app.route("/api/upload_image", methods=["POST"])
 def upload_image():
     """把浏览器图片上传到 Misskey Drive，返回可用于 agents/messages/send 的 fileId。"""
-    token = _token_from_request()
-    if not token:
-        return jsonify({"error": "缺少鉴权 token"}), 401
+    token, _user, auth_err = _authenticate_request(allow_header=True)
+    if auth_err:
+        return auth_err
     uploaded = request.files.get("file")
     if uploaded is None or not uploaded.filename:
         return jsonify({"error": "请选择图片文件"}), 400
@@ -2070,6 +2620,14 @@ def upload_image():
         if not file_id:
             return jsonify({"error": "Misskey 上传响应缺少文件 ID"}), 502
         return jsonify({"id": file_id, "file": body}), 200
+    except requests.exceptions.HTTPError as e:
+        status = e.response.status_code if e.response is not None else 502
+        if status in (401, 403):
+            _invalidate_token_auth(token)
+            return jsonify({"error": "token 无效或已过期"}), status
+        detail = e.response.text if e.response is not None else str(e)
+        logging.error(f"上传图片到 Misskey 失败: {detail}")
+        return jsonify({"error": "上传图片失败", "detail": detail}), 502
     except requests.exceptions.RequestException as e:
         detail = e.response.text if e.response is not None else str(e)
         logging.error(f"上传图片到 Misskey 失败: {detail}")
@@ -2077,54 +2635,79 @@ def upload_image():
     except (TypeError, ValueError) as e:
         return jsonify({"error": f"解析图片上传响应失败: {e}"}), 502
 
+
+def _maybe_clear_matching_session_cookie(response, token):
+    cookie_payload = _verify_session_cookie(request.cookies.get(SESSION_COOKIE_NAME))
+    if cookie_payload and token and hmac.compare_digest(cookie_payload.get("tfp", ""), _token_fingerprint(token)[:32]):
+        _clear_session_cookie(response)
+    return response
+
+
 @app.route("/api/set_token", methods=["POST"])
 def set_token():
     """兼容旧客户端：验证并激活 token。"""
+    allowed, retry_after = _check_api_rate_limit("auth", _client_ip() or "unknown", AUTH_RATE_LIMIT_MAX)
+    if not allowed:
+        logging.warning("触发鉴权接口限流: endpoint=/api/set_token ip=%s", _client_ip())
+        return _rate_limit_error_response(retry_after)
     data = request.get_json(silent=True) or {}
     token = _token_from_json(data)
     if not token:
         return jsonify({"error": "token 不能为空"}), 400
     try:
-        user = _validate_misskey_token(token)
-        if user is None:
-            return jsonify({"error": "token 无效或已过期"}), 401
+        user = _verify_token_active(token, force_refresh=True)
         _activate_misskey_token(token)
-        logging.info(">>> 鉴权 token 已验证并激活")
-        return jsonify({"status": "success"})
-    except requests.exceptions.RequestException as e:
+        logging.info(">>> 鉴权 token 已验证并激活: uid=%s fp=%s ip=%s", user["id"], _token_fingerprint(token)[:12], _client_ip())
+        resp = jsonify({"status": "success"})
+        return _attach_session_cookie(resp, user["id"], token)
+    except TokenAuthError as exc:
+        logging.warning("激活 token 失败: ip=%s fp=%s status=%s reason=%s", _client_ip(), _token_fingerprint(token)[:12], exc.status_code, exc)
+        resp = jsonify({"error": str(exc)})
+        resp.status_code = exc.status_code
+        return _maybe_clear_matching_session_cookie(resp, token)
+    except TokenValidationUnavailableError as e:
         logging.error(f"激活 token 时验证请求失败: {e}")
         return jsonify({"error": "暂时无法验证 token"}), 502
 
 @app.route("/api/validate_token", methods=["POST"])
 def validate_token():
     """验证并激活 Misskey token。"""
+    allowed, retry_after = _check_api_rate_limit("auth", _client_ip() or "unknown", AUTH_RATE_LIMIT_MAX)
+    if not allowed:
+        logging.warning("触发鉴权接口限流: endpoint=/api/validate_token ip=%s", _client_ip())
+        return _rate_limit_error_response(retry_after)
     data = request.get_json(silent=True) or {}
     token = _token_from_json(data)
     if not token:
         return jsonify({"ok": False, "error": "token 不能为空"}), 400
     try:
-        body = _validate_misskey_token(token)
-        if body is not None:
-            _activate_misskey_token(token)
-            return jsonify({
-                "ok": True,
-                "user": {
-                    "id": body.get("id"),
-                    "username": body.get("username"),
-                    "name": body.get("name"),
-                }
-            })
-        return jsonify({"ok": False, "error": "token 无效或已过期"}), 401
-    except requests.exceptions.RequestException as e:
+        user = _verify_token_active(token, force_refresh=True)
+        _activate_misskey_token(token)
+        resp = jsonify({
+            "ok": True,
+            "user": {
+                "id": user.get("id"),
+                "username": user.get("username"),
+                "name": user.get("name"),
+            }
+        })
+        return _attach_session_cookie(resp, user["id"], token)
+    except TokenAuthError as exc:
+        logging.warning("验证 token 未通过: ip=%s fp=%s status=%s reason=%s", _client_ip(), _token_fingerprint(token)[:12], exc.status_code, exc)
+        resp = jsonify({"ok": False, "error": str(exc)})
+        resp.status_code = exc.status_code
+        return _maybe_clear_matching_session_cookie(resp, token)
+    except TokenValidationUnavailableError as e:
         logging.error(f"验证 token 失败: {e}")
         return jsonify({"ok": False, "error": "暂时无法验证 token"}), 502
-    except (TypeError, ValueError) as e:
-        logging.error(f"解析 token 验证响应失败: {e}")
-        return jsonify({"ok": False, "error": "token 验证响应无效"}), 502
 
 @app.route("/api/miauth_check", methods=["POST"])
 def miauth_check():
     """用 MiAuth session 换取 Misskey token。"""
+    allowed, retry_after = _check_api_rate_limit("auth", _client_ip() or "unknown", AUTH_RATE_LIMIT_MAX)
+    if not allowed:
+        logging.warning("触发鉴权接口限流: endpoint=/api/miauth_check ip=%s", _client_ip())
+        return _rate_limit_error_response(retry_after)
     data = request.get_json(silent=True) or {}
     session_id = str(data.get("session_id") or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9-]{1,128}", session_id):
@@ -2136,6 +2719,8 @@ def miauth_check():
             timeout=15,
         )
         body = resp.json() if resp.content else {}
+        if isinstance(body, dict) and isinstance(body.get("token"), str) and _is_token_revoked(body["token"]):
+            return jsonify({"ok": False, "error": "该 token 已被吊销，请重新授权"}), 401
         return jsonify(body), resp.status_code
     except Exception as e:
         logging.error(f"MiAuth check 失败: {e}")
@@ -2144,7 +2729,7 @@ def miauth_check():
 
 if __name__ == "__main__":
     logging.info("服务启动，等待前端设置 token...")
-    host = os.environ.get("ALIYA_HOST", "0.0.0.0")
+    host = os.environ.get("ALIYA_HOST", "127.0.0.1")
     port = int(os.environ.get("ALIYA_PORT", "4000"))
     debug = os.environ.get("ALIYA_DEBUG", "").strip().lower() in {"1", "true", "yes", "on"}
     app.run(host=host, port=port, debug=debug, use_reloader=False)
