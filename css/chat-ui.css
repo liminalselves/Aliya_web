@@ -1,5 +1,5 @@
 /* PC/移动端共用：Operation 抽屉、消息操作菜单、对话框、轻提示、报错卡片、停止输出。
- * 尺寸统一用 px，不随 setRem 缩放；移动端布局由 html.is-mobile（index-m.html）切换。
+ * 尺寸统一用 px，不随 setRem 缩放；移动端布局由 html.is-mobile（templates/mobile.html）切换。
  */
 :root {
     --ui-accent: #e6a15a;

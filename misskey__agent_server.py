@@ -1,5 +1,5 @@
 from pathlib import Path, PurePosixPath
-from flask import Flask, Response, request, jsonify, send_from_directory, abort, has_request_context
+from flask import Flask, Response, request, jsonify, send_from_directory, abort, has_request_context, redirect
 from flask_cors import CORS
 import threading
 import asyncio
@@ -163,10 +163,20 @@ LOCAL_CORS_ORIGINS = [
 CORS(app, resources={r"/api/*": {"origins": LOCAL_CORS_ORIGINS}}, supports_credentials=True)
 
 FRONTEND_ROOT = Path(__file__).resolve().parent
+TEMPLATES_ROOT = FRONTEND_ROOT / "templates"
 STATIC_DIRS = {"audio", "css", "img", "js"}
 CACHEABLE_STATIC_DIRS = {"audio", "img"}
 SHORT_CACHE_STATIC_DIRS = {"css", "js"}
-HTML_PAGES = {"index.html", "index-p.html", "index-m.html"}
+LEGACY_ENTRY_PATHS = {"index.html", "index-p.html", "index-m.html"}
+UI_TEMPLATES = {
+    "desktop": "desktop.html",
+    "mobile": "mobile.html",
+}
+_TABLET_UA_RE = re.compile(r"\b(?:ipad|tablet|playbook|silk)\b", re.IGNORECASE)
+_MOBILE_UA_RE = re.compile(
+    r"\b(?:iphone|ipod|windows phone|iemobile|blackberry|bb10|opera mini|opera mobi|webos|phone|mobi|mobile)\b",
+    re.IGNORECASE,
+)
 
 _metadata_cache = {}
 _metadata_cache_inflight = {}
@@ -207,10 +217,11 @@ def add_response_headers(response):
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
     else:
-        clean_path = path.lstrip("/") or "index.html"
-        first_part = clean_path.split("/", 1)[0]
-        if clean_path in HTML_PAGES:
+        clean_path = path.lstrip("/")
+        first_part = clean_path.split("/", 1)[0] if clean_path else ""
+        if not clean_path or clean_path in LEGACY_ENTRY_PATHS:
             response.headers["Cache-Control"] = "no-cache, max-age=0, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
         elif clean_path == "js/config.js":
             # 开发时会被频繁临时修改（切换 msk 实例），不允许缓存。
             response.headers["Cache-Control"] = "no-cache, max-age=0, must-revalidate"
@@ -966,9 +977,40 @@ def _string_from_json(data, key, max_len=None):
     return value
 
 
+def _is_mobile_user_agent(user_agent, ch_mobile=None):
+    """根据浏览器 Client Hints（Sec-CH-UA-Mobile）与 User-Agent 判断是否为移动端。"""
+    if isinstance(ch_mobile, str) and ch_mobile.strip() == "?1":
+        return True
+    ua = str(user_agent or "")
+    if not ua:
+        return False
+    if _TABLET_UA_RE.search(ua):
+        return False
+    return _MOBILE_UA_RE.search(ua) is not None
+
+
+def _select_ui_variant():
+    """选择根路径 UI 形态：支持 ?view= / ?ui= 调试覆盖，默认按浏览器 UA 自动选择。"""
+    forced = (request.args.get("view") or request.args.get("ui") or "").strip().lower()
+    if forced in {"pc", "desktop"}:
+        return "desktop"
+    if forced in {"m", "mobile"}:
+        return "mobile"
+    if _is_mobile_user_agent(
+        request.headers.get("User-Agent", ""),
+        request.headers.get("Sec-CH-UA-Mobile", ""),
+    ):
+        return "mobile"
+    return "desktop"
+
+
 @app.route("/", methods=["GET"])
 def index():
-    return send_from_directory(FRONTEND_ROOT, "index.html")
+    variant = _select_ui_variant()
+    response = send_from_directory(TEMPLATES_ROOT, UI_TEMPLATES[variant])
+    response.headers["Vary"] = "User-Agent, Sec-CH-UA-Mobile"
+    response.headers["Accept-CH"] = "Sec-CH-UA-Mobile"
+    return response
 
 
 @app.route("/js/config.js", methods=["GET"])
@@ -981,9 +1023,12 @@ def frontend_config_script():
 @app.route("/<path:filename>", methods=["GET"])
 def frontend_file(filename):
     filename, parts = _safe_frontend_path(filename)
+    if filename in LEGACY_ENTRY_PATHS:
+        qs = request.query_string.decode("utf-8", errors="ignore")
+        target = f"/?{qs}" if qs else "/"
+        return redirect(target, code=301)
     first_part = parts[0]
-    is_page = filename in {"index.html", "index-p.html", "index-m.html", "favicon.ico"}
-    if is_page:
+    if filename == "favicon.ico":
         return send_from_directory(FRONTEND_ROOT, filename)
     if first_part in STATIC_DIRS and len(parts) > 1:
         return send_from_directory(FRONTEND_ROOT / first_part, "/".join(parts[1:]))

@@ -24,9 +24,9 @@ Aliya Web 是一个面向 Misskey Agent 的本地 Web 前端与 Flask 代理服�
 
 ```text
 Aliya_web/
-├── index.html                 # Flask 默认入口
-├── index-p.html               # 桌面端页面
-├── index-m.html               # 移动端页面
+├── templates/
+│   ├── desktop.html           # 桌面端 UI 模板（由 `/` 按 UA 自动选择）
+│   └── mobile.html            # 移动端 UI 模板（由 `/` 按 UA 自动选择）
 ├── misskey_server.py          # 推荐启动入口
 ├── misskey__agent_server.py   # Flask 应用与 Misskey API 代理
 ├── css/                       # 页面样式
@@ -89,7 +89,7 @@ $env:ALIYA_DEBUG = "0"
 python misskey_server.py
 ```
 
-启动后访问 `http://127.0.0.1:4000/`。首次使用时，在页面的 `Settings` 中完成 Misskey 授权或填写 Token。
+启动后访问 `http://127.0.0.1:4000/`（服务端会根据浏览器 User-Agent / Client Hints 自动选择桌面端或移动端 UI，不再依赖 `/index-p.html` 或 `/index-m.html`；调试时也可通过 `/?view=pc` 或 `/?view=mobile` 强制切换）。首次使用时，在页面的 `Settings` 中完成 Misskey 授权或填写 Token。
 
 ## 页面说明
 
