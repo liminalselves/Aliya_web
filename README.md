@@ -1,13 +1,13 @@
 # Aliya Web
 
-Aliya Web 是一个面向 Misskey Agent 的本地 Web 前端与 Flask 代理服务，提供对话、会话管理、msk 托管控制台（模型/生图/主动消息/记忆/世界书/规则/文风）、分段输出和 Token 授权等功能。
+Aliya Web 是一个面向 Misskey Agent 的本地 Web 前端与 Flask 代理服务，提供对话、会话管理、msk 托管控制台（模型/生图/主动消息/记忆/世界书/规则/表情包/文风）、分段输出和 Token 授权等功能。
 
 ## 功能
 
 - 与 Aliya Agent 进行对话，并轮询获取新消息
 - Misskey MiAuth 授权和 Token 验证
 - Aliya 会话的创建、切换、重命名和删除
-- msk 托管控制台：模型、生图、主动消息、记忆、世界书、规则、文风面板通过 `agent-control-embed` 嵌入（协议见 misskey 项目 `docs/agent-control-embed.md`）
+- msk 托管控制台：模型、生图、主动消息、记忆、世界书、规则、表情包、文风面板通过 `agent-control-embed` 嵌入（协议见 misskey 项目 `docs/agent-control-embed.md`）；与 msk 会话页一致，站点关闭表情包功能时不显示「表情包」页签
 - 分段输出：仅影响前端展示与播放，不改写原始消息
 - 停止输出：等待回复时可中断生成，用户消息会撤回到输入框
 - 模型调用报错：失败原因、HTTP 状态和每个 Key 的尝试详情以卡片显示在聊天流中，可重试的错误带「重试发送」
@@ -93,7 +93,7 @@ python misskey_server.py
 
 ## 页面说明
 
-- `Operation`：抽屉面板（桌面端从左侧滑出、竖排页签；移动端从底部滑出、横向页签，可下拉把手关闭），包含会话管理、消息显示开关，以及嵌入的 msk 托管控制台（模型/生图/主动消息/记忆/世界书/规则/文风）。
+- `Operation`：操作面板（桌面端为居中弹窗、顶部页签；移动端从底部滑出、横向页签，可下拉把手关闭），包含会话管理、消息显示开关，以及嵌入的 msk 托管控制台（模型/生图/主动消息/记忆/世界书/规则/表情包/文风）。
 - `Settings`：填写或更新 Misskey API Token。
 
 ## 配置与安全
@@ -114,7 +114,7 @@ python misskey_server.py
 
 ### 控制台面板加载失败或提示鉴权失败
 
-确认 Token 有效，且 `js/config.js` 与后端 `MSK_ORIGIN` 指向的 msk 实例已部署 `/agents/embed` 托管控制台。生产站未部署该功能时，面板会提示脚本加载失败或鉴权失败。
+确认 Token 有效，且启动参数（后端 `MSK_ORIGIN`）指向的 msk 实例已部署 `/agents/embed` 托管控制台；未部署时面板会提示脚本加载失败或鉴权失败。
 
 ### PowerShell 中文乱码
 

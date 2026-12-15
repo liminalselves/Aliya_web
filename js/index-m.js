@@ -1639,6 +1639,7 @@ document.addEventListener("DOMContentLoaded", function (event) {
                 enabled: data.enabled === true,
                 stickers: data.stickers || {}
             });
+            opSetStickersTabVisible(data.enabled === true);
         } catch (err) {
             console.log("加载表情包上下文失败：", err);
             if (revision === stickerContextRevision) window.AliyaMessageRenderer.setStickerContext(null);
@@ -2460,6 +2461,15 @@ document.addEventListener("DOMContentLoaded", function (event) {
         if (opCurrentPage === "settings") syncSettingsPage();
     }
 
+    // Mirror the msk session page: hide the stickers tab while the site-wide sticker switch is off,
+    // and fall back to the session page if it is currently open.
+    function opSetStickersTabVisible(visible) {
+        var btn = opSubnav && opSubnav.querySelector('[data-op-target="stickers"]');
+        if (!btn) return;
+        btn.hidden = !visible;
+        if (!visible && opCurrentPage === "stickers") opSetPage("session");
+    }
+
     function opSaveSegmentedOutput(enabled) {
         enabled = enabled === true;
         if (segConfig.enabled === enabled) return;
@@ -2630,9 +2640,9 @@ document.addEventListener("DOMContentLoaded", function (event) {
     }
 
     // ==================== msk 托管控制台（agent-control-embed） ====================
-    // 模型/生图/主动消息/记忆/世界书/规则/文风面板由 msk 的 /agents/embed 页面托管，
+    // 模型/生图/主动消息/记忆/世界书/规则/表情包/文风面板由 msk 的 /agents/embed 页面托管，
     // 本项目只负责抽屉、导航和聊天界面。协议见 misskey 项目 docs/agent-control-embed.md。
-    var AGENT_CONTROL_PANELS = ["model", "draw", "proactive", "memory", "worldbook", "rules", "style"];
+    var AGENT_CONTROL_PANELS = ["model", "draw", "proactive", "memory", "worldbook", "rules", "stickers", "style"];
     var opAgentControlHost = document.getElementById("opAgentControlHost");
     var opAgentControlStatus = document.getElementById("opAgentControlStatus");
     var opAgentControlScriptPromise = null;
@@ -2648,7 +2658,7 @@ document.addEventListener("DOMContentLoaded", function (event) {
         opAgentControlScriptPromise = new Promise(function(resolve, reject) {
             var script = document.createElement("script");
             // msk 以 max-age=86400 提供该脚本且无内容指纹，必须带版本号否则浏览器整天都用旧缓存（缺 setPanel 等新方法）
-            script.src = MSK_ORIGIN + "/agent-control-embed.js?v=20260918-03";
+            script.src = MSK_ORIGIN + "/agent-control-embed.js?v=20261215-01";
             script.onload = function() { resolve(); };
             script.onerror = function() {
                 opAgentControlScriptPromise = null;
